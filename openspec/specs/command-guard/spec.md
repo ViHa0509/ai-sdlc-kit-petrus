@@ -49,8 +49,35 @@ The kit SHALL deny Bash commands that print a secret file with a file reader: `c
 - **THEN** the call is allowed
 
 ### Requirement: Quoted text does not trigger rules
-Rules SHALL look only at command words: quoted arguments and heredoc bodies (such as commit messages) MUST NOT trigger a rule.
+Rules SHALL look only at command words: quoted arguments and heredoc bodies (such as commit messages) MUST NOT trigger a rule. The one exception is the inline code of an interpreter (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`, `bun -e`, `deno eval`), whose string literals are checked for secret and guard file names.
 
 #### Scenario: Commit message mentions a forbidden command
 - **WHEN** an agent runs `git commit -m "docs: never use git push --force"`
 - **THEN** no command rule denies it
+
+### Requirement: Destructive commands need a person
+Before a Bash tool call, the kit SHALL answer `ask` (a person confirms) for `git reset --hard`, `git clean -f`, `git branch -D`, `terraform destroy`, `kubectl delete`, and a recursive delete that reaches a tracked path, the repo root or a path outside the repo. A deny wins over `ask`; gates run first. `"hooks": {"confirm": false}` turns it off.
+
+#### Scenario: Hard reset
+- **WHEN** an agent runs `git reset --hard HEAD~1`
+- **THEN** the call asks a person to confirm
+
+#### Scenario: Deleting build output
+- **GIVEN** `node_modules` holds no tracked file
+- **WHEN** an agent runs `rm -rf node_modules`
+- **THEN** the guard allows it
+
+#### Scenario: Deleting committed code
+- **WHEN** an agent runs `rm -rf src` and `src` holds tracked files
+- **THEN** the call asks a person to confirm
+
+### Requirement: Guard files need a person
+The kit SHALL answer `ask` when an agent changes `.sdlc/gates.json`, `.claude/settings.json` or `.claude/settings.local.json`, in any folder, with Write, Edit, MultiEdit or NotebookEdit, or through Bash (a redirect, a writer such as `rm`, `mv`, `tee`, `sed -i` or `Set-Content`, or interpreter inline code naming the file). Reading, diffing and staging the file are allowed.
+
+#### Scenario: Agent turns gates off
+- **WHEN** an agent edits `.sdlc/gates.json` to set `"hooks": {"gates": false}`
+- **THEN** the call asks a person to confirm
+
+#### Scenario: Agent disables all hooks
+- **WHEN** an agent runs `echo '{"disableAllHooks": true}' > .claude/settings.local.json`
+- **THEN** the call asks a person to confirm

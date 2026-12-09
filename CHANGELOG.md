@@ -2,6 +2,20 @@
 
 All notable changes to this kit. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semantic versioning.
 
+## 0.5.0 - 2026-12-09
+
+Intent-based limits: rules that only lived in prompts are now enforced by hooks the agent cannot switch off on its own.
+
+### Added
+- Confirmation (`ask`) before destructive commands: `git reset --hard`, `git clean -f`, `git branch -D`, `terraform destroy`, `kubectl delete`, and recursive deletes that reach tracked files or leave the repository. Deleting untracked build output (`rm -rf node_modules`) stays silent. Turn off per repo with `"hooks": {"confirm": false}`.
+- Guard files: changing `.sdlc/gates.json` or `.claude/settings*.json` (Write/Edit or through Bash) asks a person, so an agent cannot turn the gates or hooks off by itself.
+- Read guard (`pre-read` on Read and Grep): reading `.env`, key and certificate files is denied, also through `python -c` / `node -e` inline code.
+- Protected paths are enforced on Bash writes too (`rm`, `mv`, `sed -i`, `>`, `Set-Content`, ...).
+
+### Changed
+- In repos with `protected` globs, the pre-bash hook starts Python for every Bash call (about 0.2-0.5 s on Windows).
+- Existing repos: restart Claude Code after updating; nothing to change in `.sdlc/gates.json`.
+
 ## 0.4.0 - 2026-11-07
 
 ### Added

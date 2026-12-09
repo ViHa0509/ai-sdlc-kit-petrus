@@ -47,6 +47,7 @@ Rows with `yes` in **Check?** are checks; the verifier runs every check and noth
 - After the dev agents finish a change, always run e2e: `qc-e2e` writes and runs Playwright tests from the change's specs. Send each failure back to the dev agent that owns the area, then run `qc-e2e` again; repeat until the suite passes. A change is not done, committed or archived while e2e fails.
 - Checks also run as hook gates from `.sdlc/gates.json` (written by `/ai-sdlc-kit:gates`): commit gates before `git commit`, push gates (e2e) before `git push`. A denied commit is a failed check: fix it, never bypass it. Passed or `(cached)` gates need no rerun.
 - `SDLC_HOOKS=off` turns the kit's hooks off; it is for humans only, never for agents.
+- A hook that asks for confirmation (hard reset, deleting tracked files, changing `.sdlc/gates.json` or `.claude/settings*.json`) is a human decision: never look for another command that does the same thing.
 - Before a PR, run the verifier subagent on the change and paste its report into the PR.
 - Never weaken or delete a test to make it pass.
 

@@ -4,6 +4,7 @@
 Python 3.8+ standard library only. Called by hooks/run.sh with one subcommand:
 
   pre-write      PreToolUse  Write|Edit|MultiEdit|NotebookEdit  secret guard, protected paths
+  pre-read       PreToolUse  Read|Grep                          secret guard (no reading secret files)
   pre-bash       PreToolUse  Bash                               command guard, staged secrets, commit/push gates
   post-write     PostToolUse Write|Edit|MultiEdit               optional silent formatter
   stop           Stop                                           stop gates with a loop guard
@@ -15,6 +16,7 @@ Python 3.8+ standard library only. Called by hooks/run.sh with one subcommand:
 Hooks fail open: any error allows the call. Output is JSON on stdout or nothing.
 """
 
+import glob
 import hashlib
 import json
 import math
@@ -34,7 +36,9 @@ TAIL_LINES = 20
 MAX_LINE = 200
 MAX_STOP_BLOCKS = 2
 CONTEXT_MAX_LINES = 15
-SECRET_SUBCOMMANDS = ("pre-write", "pre-bash")
+SECRET_SUBCOMMANDS = ("pre-write", "pre-bash", "pre-read")
+# Files that switch the kit's own guards or Claude Code's hooks and permissions: changing them needs a human.
+GUARD_FILES = (".sdlc/gates.json", ".claude/settings.json", ".claude/settings.local.json")
 
 
 # --------------------------------------------------------------------------- utils
@@ -53,6 +57,13 @@ def deny(reason):
             "permissionDecisionReason": reason,
         }
     }
+
+
+def ask(reason, context=None):
+    out = {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": reason}
+    if context:
+        out["additionalContext"] = context
+    return {"hookSpecificOutput": out}
 
 
 def pre_context(text):
@@ -400,7 +411,42 @@ def pre_write(data):
                 "positive, ask the user to add a secrets.allow pattern in .sdlc/gates.json."
                 % (shown, format_findings(findings))
             )
+
+    if hook_on(cfg, "confirm") and is_guard_file(path):
+        return ask(guard_file_reason(rel or path))
     return None
+
+
+def is_guard_file(path):
+    p = path.strip("\"'").replace("\\", "/")
+    return any(p == g or p.endswith("/" + g) for g in GUARD_FILES)
+
+
+def guard_file_reason(rel):
+    return ("Confirm: %s controls the kit's guards or Claude Code's hooks and permissions. An agent must not "
+            "change it on its own; a person approves this change." % rel)
+
+
+def secret_glob(pattern):
+    """True when a Grep glob such as `.env*` or `*.pem` selects secret files."""
+    return bool(pattern) and is_secret_file(pattern.replace("*", "").replace("?", ""))
+
+
+def pre_read(data):
+    ti = data.get("tool_input") or {}
+    cfg = load_config(find_root(data.get("cwd") or os.getcwd()))
+    if not hook_on(cfg, "secrets"):
+        return None
+    for p in (ti.get("file_path"), ti.get("path")):
+        if p and is_secret_file(p):
+            return deny(READ_SECRET % os.path.basename(p.replace("\\", "/").rstrip("/")))
+    if data.get("tool_name") == "Grep" and secret_glob(ti.get("glob") or ""):
+        return deny(READ_SECRET % ti.get("glob"))
+    return None
+
+
+READ_SECRET = ("Secret guard: do not read secret files (%s); their values would enter the conversation and logs. "
+               "Ask the user for the variable names you need, or read .env.example.")
 
 
 # --------------------------------------------------------------------------- shell parsing
@@ -652,6 +698,144 @@ def check_print(words):
     return None
 
 
+# Inline code: `python -c "open('.env')"` reads a secret without a file reader.
+INTERPRETERS = {"python": "-c", "python3": "-c", "py": "-c", "node": "-e", "ruby": "-e", "perl": "-e",
+                "php": "-r", "bun": "-e", "deno": "eval"}
+STRING_LITERAL = re.compile(r"""(['"])([^'"\n]{1,300})\1""")
+
+
+def inline_code(words):
+    flag = INTERPRETERS.get(base_cmd(words[0]))
+    if not flag:
+        return None
+    for j, w in enumerate(words[1:-1], 1):
+        if w.lower() == flag or (flag != "eval" and w.startswith("-") and not w.startswith("--")
+                                 and w.endswith(flag[1])):
+            return words[j + 1]
+    return None
+
+
+def check_inline_code(words):
+    """Deny inline code that names a secret file; ask when it names a guard file."""
+    code = inline_code(words)
+    if not code:
+        return None, None
+    for m in STRING_LITERAL.finditer(code):
+        lit = m.group(2)
+        if is_secret_file(lit):
+            return deny(READ_SECRET % os.path.basename(lit.replace("\\", "/"))), None
+        if is_guard_file(lit):
+            return None, guard_file_reason(lit)
+    return None, None
+
+
+# Commands that change or delete files, and what they write to (all their path arguments).
+WRITERS = {"rm", "mv", "cp", "tee", "truncate", "shred", "unlink", "rmdir", "del", "erase", "rd", "move", "copy",
+           "remove-item", "ri", "move-item", "mi", "copy-item", "cpi", "set-content", "sc", "add-content", "ac",
+           "out-file", "clear-content", "clc", "rename-item", "ren", "new-item", "ni"}
+IN_PLACE = {"sed", "perl"}
+COPIERS = {"cp", "copy", "copy-item", "cpi"}  # only the destination is written
+REDIRECT = re.compile(r"^\d*>>?(.*)$")
+
+
+def written_paths(words):
+    """Paths a simple command writes or deletes: redirect targets, writer arguments, `sed -i` files."""
+    out = []
+    i = 0
+    while i < len(words):
+        m = REDIRECT.match(words[i])
+        if m:
+            if m.group(1):
+                out.append(m.group(1))
+            elif i + 1 < len(words):
+                out.append(words[i + 1])
+                i += 1
+        i += 1
+    b = base_cmd(words[0])
+    in_place = b in IN_PLACE and any(re.match(r"^-[A-Za-z]*i", w) or w.startswith("--in-place") for w in words[1:])
+    if b in WRITERS or in_place:
+        args = [w for w in words[1:] if not w.startswith("-") and not REDIRECT.match(w)]
+        out += args[-1:] if b in COPIERS else args
+    return [p for p in out if p and not p.startswith("&")]
+
+
+def is_tracked(root, rel):
+    code, out = git(root, "ls-files", "--", rel, timeout=10)
+    return code == 0 and bool(out.strip())
+
+
+def check_writes(words, cwd, root, cfg):
+    """Deny writing a committed protected file through the shell; ask before writing a guard file."""
+    pats = (cfg.get("protected") or []) if hook_on(cfg, "protected") else []
+    for p in written_paths(words):
+        if hook_on(cfg, "confirm") and is_guard_file(p):
+            return None, guard_file_reason(p)
+        if not pats:
+            continue
+        rel = rel_path(root, p if os.path.isabs(p) else os.path.join(cwd, p))
+        hit = rel and next((g for g in pats if glob_match(g, rel)), None)
+        if hit and is_committed(root, rel):
+            return deny("Protected path: %s matches '%s' in .sdlc/gates.json and is already committed, so it must "
+                        "not be changed or deleted. Create a new file instead (for example a new migration)."
+                        % (rel, hit)), None
+    return None, None
+
+
+def recursive_delete_targets(words):
+    b = base_cmd(words[0])
+    args = words[1:]
+    if b == "rm":
+        if any(a == "--recursive" or re.match(r"^-[A-Za-z]*[rR]", a) for a in args):
+            return [a for a in args if not a.startswith("-")]
+    elif b in ("remove-item", "ri", "rd", "rmdir", "del", "erase"):
+        if any(a.lower().startswith(("-r", "/s")) for a in args):
+            return [a for a in args if not a.startswith(("-", "/"))]
+    return []
+
+
+def delete_reaches_tracked(targets, cwd, root):
+    """A recursive delete needs a person when it reaches committed work or leaves the repo."""
+    for t in targets:
+        full = t if os.path.isabs(t) else os.path.join(cwd, t)
+        paths = glob.glob(full) if any(ch in t for ch in "*?[") else [full]
+        for p in paths:
+            rel = rel_path(root, p)
+            if rel is None or rel in (".", ""):
+                return t
+            if os.path.exists(p) and is_tracked(root, rel):
+                return t
+        if t.strip("\"'") in ("~", "/", "*", ".", "..") or t.startswith("~"):
+            return t
+    return None
+
+
+def check_destructive(words, parts, cwd, root):
+    """Return a reason when the command destroys work or reaches outside the repo; a person must confirm it."""
+    if parts and parts[1]:
+        _, sub, args = parts
+        if sub == "reset" and "--hard" in args:
+            return "git reset --hard discards uncommitted work"
+        if sub == "clean" and any(a == "--force" or re.match(r"^-[A-Za-z]*f", a) for a in args):
+            return "git clean -f deletes untracked files"
+        if sub == "branch" and any(a == "-D" or re.match(r"^-[A-Za-z]*D", a) for a in args):
+            return "git branch -D deletes a branch that may not be merged"
+        return None
+    b = base_cmd(words[0])
+    if b == "terraform" and ("destroy" in words[1:] or "-destroy" in words[1:]):
+        return "terraform destroy removes infrastructure"
+    if b == "kubectl" and "delete" in words[1:2]:
+        return "kubectl delete removes cluster resources"
+    hit = delete_reaches_tracked(recursive_delete_targets(words), cwd, root)
+    if hit:
+        return "recursive delete of %s reaches committed files or leaves the repository" % hit
+    return None
+
+
+def ask_summary(reasons):
+    return ("Confirm: %s. A person approves this; an agent running unattended stops here with `needs human`."
+            % "; ".join(reasons))
+
+
 # --------------------------------------------------------------------------- diff scanning
 
 
@@ -886,12 +1070,34 @@ def pre_bash(data):
 
     cmds = list(simple_commands(command))
     commit, push, adds_files = None, None, False
+    asks = []
     for words in cmds:
+        if base_cmd(words[0]) in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) > 1:
+            target = words[1].strip("\"'")
+            target = target if os.path.isabs(target) else os.path.join(cwd, target)
+            if os.path.isdir(target):
+                cwd = target
+            continue
         if hook_on(cfg, "commands"):
             reason = check_print(words)
             if reason:
                 return deny(reason)
+        if hook_on(cfg, "secrets") or hook_on(cfg, "confirm"):
+            denial, why = check_inline_code(words)
+            if denial and hook_on(cfg, "secrets"):
+                return denial
+            if why and hook_on(cfg, "confirm"):
+                asks.append(why)
+        denial, why = check_writes(words, cwd, root, cfg)
+        if denial:
+            return denial
+        if why:
+            asks.append(why)
         parts = git_parts(words)
+        if hook_on(cfg, "confirm"):
+            why = check_destructive(words, parts, cwd, root)
+            if why:
+                asks.append(why)
         if not parts or not parts[1]:
             continue
         opts, sub, args = parts
@@ -929,7 +1135,7 @@ def pre_bash(data):
                         "user to add a secrets.allow pattern in .sdlc/gates.json." % listed)
 
     if not hook_on(cfg, "gates") or not cfg.get("gates"):
-        return None
+        return ask(ask_summary(asks)) if asks else None
     stages = []
     if commit is not None:
         stages.append("commit")
@@ -943,6 +1149,8 @@ def pre_bash(data):
         if any(r["status"] == "fail" for r in results):
             return deny(failure_summary(stage, results))
         lines.append(passed_line(results))
+    if asks:
+        return ask(ask_summary(asks), "; ".join(lines) or None)
     if lines:
         return pre_context("; ".join(lines))
     return None
@@ -1305,6 +1513,7 @@ def cmd_init_gates(args):
 
 HOOKS = {
     "pre-write": pre_write,
+    "pre-read": pre_read,
     "pre-bash": pre_bash,
     "post-write": post_write,
     "stop": stop,

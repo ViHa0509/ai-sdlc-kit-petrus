@@ -1,5 +1,5 @@
 {
-  "description": "ai-sdlc-kit guards and gates: secret guard, command guard, quality gates on commit/push/stop, protected paths, compact session context. Turn off with SDLC_HOOKS=off.",
+  "description": "ai-sdlc-kit guards and gates: secret guard (write and read), command guard, confirmation before destructive commands and guard-file edits, quality gates on commit/push/stop, protected paths, compact session context. Turn off with SDLC_HOOKS=off.",
   "hooks": {
     "SessionStart": [
       {
@@ -20,6 +20,16 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" pre-write",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" pre-read",
             "timeout": 30
           }
         ]

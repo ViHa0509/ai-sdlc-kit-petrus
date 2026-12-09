@@ -72,6 +72,11 @@ def denied(result):
     return bool(out) and out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
 
 
+def asked(result):
+    out = result[1]
+    return bool(out) and out.get("hookSpecificOutput", {}).get("permissionDecision") == "ask"
+
+
 def reason(result):
     return result[1]["hookSpecificOutput"]["permissionDecisionReason"]
 
@@ -219,6 +224,22 @@ class ProtectedPathTest(RepoCase):
         self.assertIsNone(self.write_call("backend/alembic/versions/0003_wip.py", "rev = '0003'\n# more\n")[1])
         self.assertIsNone(self.write_call("backend/app/main.py", "x = 1\n")[1])
 
+    def test_shell_cannot_change_committed_protected_file(self):
+        self.config({"protected": ["db/migrations/*"]})
+        self.write("db/migrations/0001.sql", "create table a (id int);\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "migration")
+        for cmd in ("rm db/migrations/0001.sql", "echo x >> db/migrations/0001.sql",
+                    "sed -i s/a/b/ db/migrations/0001.sql", "mv db/migrations/0001.sql old.sql",
+                    "cp other.sql db/migrations/0001.sql", "cd db && rm migrations/0001.sql",
+                    "Set-Content -Path db/migrations/0001.sql -Value x"):
+            r = self.bash(cmd)
+            self.assertTrue(denied(r), cmd)
+            self.assertIn("Protected path", reason(r))
+        for cmd in ("cat db/migrations/0001.sql", "cp db/migrations/0001.sql /tmp/copy.sql",
+                    "echo x > db/migrations/0002.sql", "sed -n 1p db/migrations/0001.sql"):
+            self.assertIsNone(self.bash(cmd)[1], cmd)
+
 
 class CommandGuardTest(RepoCase):
     def test_force_push(self):
@@ -261,6 +282,91 @@ class CommandGuardTest(RepoCase):
         self.assertTrue(denied(self.bash("ls && grep KEY backend/.env")))
         self.assertIsNone(self.bash("cat .env.example")[1])
         self.assertIsNone(self.bash("cat README.md")[1])
+
+
+class ConfirmTest(RepoCase):
+    def commit_all(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "more")
+
+    def test_destructive_git_commands_ask(self):
+        for cmd in ("git reset --hard HEAD~1", "git clean -fd", "git clean --force", "git branch -D old",
+                    "bash -c 'git reset --hard'"):
+            r = self.bash(cmd)
+            self.assertTrue(asked(r), cmd)
+            self.assertIn("needs human", reason(r))
+        for cmd in ("git reset --soft HEAD~1", "git clean -n", "git branch -d merged", "git status",
+                    'git commit -m "never git reset --hard"'):
+            self.assertIsNone(self.bash(cmd)[1], cmd)
+
+    def test_recursive_delete_of_committed_work_asks(self):
+        self.write("src/app.py", "x = 1\n")
+        self.commit_all()
+        self.write("node_modules/pkg/index.js", "x\n")  # untracked build output
+        self.write("dist/out.js", "x\n")
+        for cmd in ("rm -rf src", "rm -r src/", "rm -rf .", "rm -rf ./*", "rm -rf /", "rm -rf ~/projects",
+                    "Remove-Item -Recurse -Force src", "cd src && rm -rf ."):
+            self.assertTrue(asked(self.bash(cmd)), cmd)
+        for cmd in ("rm -rf node_modules", "rm -rf dist build", "rm src/app.py", "Remove-Item dist/out.js"):
+            self.assertIsNone(self.bash(cmd)[1], cmd)
+
+    def test_cloud_cli_asks(self):
+        self.assertTrue(asked(self.bash("terraform destroy -auto-approve")))
+        self.assertTrue(asked(self.bash("kubectl delete pvc data")))
+        self.assertIsNone(self.bash("terraform plan")[1])
+        self.assertIsNone(self.bash("kubectl get pods")[1])
+
+    def test_guard_files_ask_on_write_and_shell(self):
+        self.config({"gates": []})
+        r = self.write_call(".sdlc/gates.json", '{"hooks": {"gates": false}}')
+        self.assertTrue(asked(r))
+        self.assertIn(".sdlc/gates.json", reason(r))
+        self.assertTrue(asked(self.write_call(".claude/settings.local.json", '{"disableAllHooks": true}')))
+        home = os.path.join(self.outside, ".claude", "settings.json")
+        self.assertTrue(asked(hook("pre-write", {"tool_name": "Edit", "cwd": self.repo, "tool_input": {
+            "file_path": home, "old_string": "a", "new_string": "b"}})))
+        for cmd in ("echo '{}' > .sdlc/gates.json", "rm .sdlc/gates.json", "sed -i s/true/false/ .sdlc/gates.json",
+                    "Set-Content .claude/settings.json x", 'python -c "open(\'.sdlc/gates.json\',\'w\')"'):
+            self.assertTrue(asked(self.bash(cmd)), cmd)
+        for cmd in ("cat .sdlc/gates.json", "git add .sdlc/gates.json", "git diff .sdlc/gates.json"):
+            self.assertIsNone(self.bash(cmd)[1], cmd)
+        self.assertIsNone(self.write_call(".sdlc/log.md", "## entry\n")[1])
+
+    def test_confirm_can_be_turned_off(self):
+        self.config({"hooks": {"confirm": False}})
+        self.assertIsNone(self.bash("git reset --hard")[1])
+        self.assertIsNone(self.write_call(".sdlc/gates.json", "{}")[1])
+
+    def test_deny_wins_over_ask(self):
+        self.assertTrue(denied(self.bash("git reset --hard && git push --force origin main")))
+
+
+class ReadGuardTest(RepoCase):
+    def read(self, tool, ti):
+        return hook("pre-read", {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti,
+                                 "cwd": self.repo})
+
+    def test_read_and_grep_of_secret_files_denied(self):
+        r = self.read("Read", {"file_path": os.path.join(self.repo, "backend", ".env")})
+        self.assertTrue(denied(r))
+        self.assertIn(".env", reason(r))
+        self.assertTrue(denied(self.read("Read", {"file_path": "C:\\keys\\id_rsa"})))
+        self.assertTrue(denied(self.read("Grep", {"pattern": "KEY", "path": ".env.production"})))
+        self.assertTrue(denied(self.read("Grep", {"pattern": "KEY", "glob": ".env*"})))
+        self.assertTrue(denied(self.read("Grep", {"pattern": "x", "glob": "**/*.pem"})))
+        self.assertIsNone(self.read("Read", {"file_path": os.path.join(self.repo, ".env.example")})[1])
+        self.assertIsNone(self.read("Grep", {"pattern": "x", "glob": "*.ts", "path": "src"})[1])
+        self.assertIsNone(self.read("Read", {"file_path": os.path.join(self.repo, "README.md")})[1])
+
+    def test_inline_code_reading_secret_denied(self):
+        self.assertTrue(denied(self.bash('python -c "print(open(\'.env\').read())"')))
+        self.assertTrue(denied(self.bash("node -e \"require('fs').readFileSync('certs/server.key')\"")))
+        self.assertIsNone(self.bash('python -c "import os; print(os.environ.get(\'X\'))"')[1])
+        self.assertIsNone(self.bash('python -c "print(d.key)"')[1])
+
+    def test_read_guard_off_with_secrets_off(self):
+        self.config({"hooks": {"secrets": False}})
+        self.assertIsNone(self.read("Read", {"file_path": ".env"})[1])
 
 
 class GateTest(RepoCase):
@@ -471,6 +577,11 @@ class FailOpenTest(RepoCase):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(**env), timeout=60)
             return p.returncode, p.stdout
         self.assertEqual(shim("pre-bash", {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}), (0, b""))
+        self.assertEqual(shim("pre-read", {"tool_name": "Read", "tool_input": {"file_path": "a.py"}}), (0, b""))
+        code, out = shim("pre-read", {"tool_name": "Read", "tool_input": {"file_path": ".env"}, "cwd": self.repo})
+        self.assertIn(b"deny", out)
+        code, out = shim("pre-bash", {"tool_name": "Bash", "tool_input": {"command": "rm -rf ."}, "cwd": self.repo})
+        self.assertIn(b'"ask"', out)
         code, out = shim("pre-bash", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}, "cwd": self.repo})
         self.assertIn(b"deny", out)
         self.assertEqual(shim("stop", {"session_id": "s", "cwd": self.repo}, CLAUDE_PROJECT_DIR=self.repo), (0, b""))
@@ -535,7 +646,7 @@ class HooksJsonTest(unittest.TestCase):
                     self.assertEqual(h["type"], "command")
                     self.assertIn('"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh"', h["command"])
                     subs.add(h["command"].rsplit(" ", 1)[-1])
-        self.assertEqual(subs, {"pre-write", "pre-bash", "post-write", "stop", "session-start"})
+        self.assertEqual(subs, {"pre-write", "pre-read", "pre-bash", "post-write", "stop", "session-start"})
         self.assertEqual(set(cfg["hooks"]), {"SessionStart", "PreToolUse", "PostToolUse", "Stop"})
 
 

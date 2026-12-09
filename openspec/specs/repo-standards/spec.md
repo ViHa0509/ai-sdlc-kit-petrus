@@ -6,7 +6,7 @@ Enforces cheap repo rules from config (protected paths, an optional formatter) a
 ## Requirements
 
 ### Requirement: Protected paths
-When `.sdlc/gates.json` lists `protected` globs (relative to the repo root, `*` within one folder, `**` across folders), the kit SHALL deny Write, Edit, MultiEdit and NotebookEdit calls on an existing file that matches and is committed in HEAD (outside git: any existing file). Creating a new file, or changing one that is not committed yet, is allowed.
+When `.sdlc/gates.json` lists `protected` globs (relative to the repo root, `*` within one folder, `**` across folders), the kit SHALL deny Write, Edit, MultiEdit and NotebookEdit calls on an existing file that matches and is committed in HEAD (outside git: any existing file), and Bash commands that write or delete such a file (a redirect, `rm`, `mv`, `sed -i`, `Set-Content` and similar). Creating a new file, or changing one that is not committed yet, is allowed.
 
 #### Scenario: Applied migration
 - **GIVEN** `protected` holds `backend/alembic/versions/*` and `0001_init.py` is committed there

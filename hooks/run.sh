@@ -22,13 +22,26 @@ case "$sub" in
       grep -q '"stop"' "$cfg" 2>/dev/null || exit 0
     fi
     ;;
-  pre-bash)
-    # Every rule needs either a git command or a secret-looking file name in the command.
+  pre-read)
+    # Only secret-looking file names matter.
     input=$(cat)
     case "$input" in
-      *git*|*.env*|*.pem*|*.key*|*.p12*|*.pfx*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*) ;;
+      *.env*|*.pem*|*.key*|*.p12*|*.pfx*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*) ;;
       *) exit 0 ;;
     esac
+    ;;
+  pre-bash)
+    # Rules need a git command, a secret-looking or guard file name, a delete, or a cloud CLI.
+    # With "protected" globs configured every command is checked (a write can be a plain redirect).
+    input=$(cat)
+    if [ -z "${CLAUDE_PROJECT_DIR:-}" ] || ! grep -q '"protected"' "$cfg" 2>/dev/null; then
+      case "$input" in
+        *git*|*.env*|*.pem*|*.key*|*.p12*|*.pfx*|*id_rsa*|*id_ed25519*|*id_ecdsa*|*id_dsa*) ;;
+        *.sdlc*|*settings.json*|*settings.local.json*|*"rm "*|*"rmdir "*|*Remove-Item*|*remove-item*) ;;
+        *"del "*|*"rd "*|*"ri "*|*terraform*|*kubectl*) ;;
+        *) exit 0 ;;
+      esac
+    fi
     ;;
 esac
 
@@ -68,13 +81,13 @@ fi
 
 if [ -z "$py" ]; then
   case "$sub" in
-    pre-write|pre-bash) echo "ai-sdlc-kit: no Python 3 found; secret and command checks skipped" >&2 ;;
+    pre-write|pre-bash|pre-read) echo "ai-sdlc-kit: no Python 3 found; secret and command checks skipped" >&2 ;;
   esac
   exit 0
 fi
 [ "$py" = py ] && extra="-3"
 
-if [ "$sub" = pre-bash ]; then
+if [ "$sub" = pre-bash ] || [ "$sub" = pre-read ]; then
   printf '%s\n' "$input" | "$py" $extra "$script" "$@"
   exit 0
 fi

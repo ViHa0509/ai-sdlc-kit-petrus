@@ -2,7 +2,7 @@
 
 A small Claude Code plugin that puts an AI-native development loop into any repository, following Anthropic's [AI-native SDLC playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) on top of [OpenSpec](https://github.com/Fission-AI/OpenSpec).
 
-What you get in v0.4.0:
+What you get in v0.5.0:
 
 | Piece | What it does |
 |---|---|
@@ -12,7 +12,7 @@ What you get in v0.4.0:
 | `/ai-sdlc-kit:setup` | Copies the templates into the current repo (`docs/VISION.md` for the vision), never overwriting existing files |
 | `ai-sdlc-kit:verifier` | Read-only subagent with a fresh context: runs the `Check? = yes` commands from CLAUDE.md, checks an OpenSpec change's tasks and spec scenarios, and returns a pasteable pass/fail report |
 | Agent team | `implementer`, `scout`, `qc-ui`, `qc-e2e`, `brainstormer`, plus `/ai-sdlc-kit:orchestrate` and `/ai-sdlc-kit:brainstorm` (see below) |
-| Hooks | Secret and command guards, quality gates on commit/push/stop, protected paths, a compact session summary; `/ai-sdlc-kit:gates` writes the config (see [Hooks](#hooks)) |
+| Hooks | Secret and command guards, confirmation before destructive commands, guard files the agent cannot change alone, quality gates on commit/push/stop, protected paths, a compact session summary; `/ai-sdlc-kit:gates` writes the config (see [Hooks](#hooks)) |
 
 ## Install
 
@@ -70,8 +70,11 @@ The plugin ships Claude Code hooks (`hooks/hooks.json`). They run outside the mo
 | Hook | Event | What it does | Needs config? |
 |---|---|---|---|
 | Secret guard | PreToolUse on Write, Edit, MultiEdit, NotebookEdit | Denies new content holding a likely secret: Anthropic, OpenAI, AWS, GitHub, Google or Slack keys, PEM private keys, long random values assigned to `*key*`, `*secret*`, `*token*`, `*password*` names. The reason names only the type and line. Placeholders (`sk-...`, `<your-key>`, `xxxx`, `changeme`, empty values) pass. | No |
-| Protected paths | same | Denies changes to committed files matching `protected` globs; new and not-yet-committed files are allowed (for example a new migration next to applied ones). | `protected` |
-| Command guard | PreToolUse on Bash | Denies force-push to main/master, `git commit --no-verify` (also `-n`, `core.hooksPath`), `git add` of `.env` or key files (also through `git add -A`), and printing secret files (`cat .env`, `Get-Content .env`, `head storage/secret.key`, ...). Quoted text and heredocs, such as commit messages, never trigger it. | No |
+| Read guard | PreToolUse on Read, Grep | Denies reading `.env`, key and certificate files (also a Grep `glob` such as `.env*`); `.env.example` passes. | No |
+| Protected paths | same, and Bash | Denies changes to committed files matching `protected` globs, also through the shell (`rm`, `mv`, `sed -i`, `>`, `Set-Content`, ...); new and not-yet-committed files are allowed (for example a new migration next to applied ones). | `protected` |
+| Guard files | PreToolUse on Write, Edit and Bash | Asks a person before `.sdlc/gates.json`, `.claude/settings.json` or `.claude/settings.local.json` changes, so an agent cannot turn gates or hooks off by itself. Reading and staging pass. | No |
+| Confirm | PreToolUse on Bash | Asks a person before `git reset --hard`, `git clean -f`, `git branch -D`, `terraform destroy`, `kubectl delete`, and a recursive delete that reaches tracked files or leaves the repo. `rm -rf node_modules` and other untracked output pass. A deny always wins; gates run before the question. | No |
+| Command guard | PreToolUse on Bash | Denies force-push to main/master, `git commit --no-verify` (also `-n`, `core.hooksPath`), `git add` of `.env` or key files (also through `git add -A`), and printing secret files (`cat .env`, `Get-Content .env`, `head storage/secret.key`, `python -c "open('.env')"`, ...). Quoted text and heredocs, such as commit messages, never trigger it. | No |
 | Staged secrets | PreToolUse on Bash, `git commit` | Scans the added lines of the staged diff (plus unstaged and untracked files when the same command stages files) and denies with file, line and type. | No |
 | Commit and push gates | PreToolUse on Bash, `git commit` / `git push` | Runs the gates for that stage. A failure denies the call with the failing names, exit codes and the last 20 lines of each failing output; success adds one `gates passed: ...` line. | `gates` |
 | Stop gate | Stop | When files changed in the session, runs the `stop` gates before the agent may finish; blocks at most twice in a row (`stop_hook_active` guard). | a gate with `"on": ["stop"]` |
@@ -94,14 +97,15 @@ Run `/ai-sdlc-kit:gates` to create it from the CLAUDE.md rows marked as checks (
   "protected": ["backend/alembic/versions/*"],
   "format": [{"glob": "backend/**/*.py", "cmd": "cd backend && ruff format {file}"}],
   "secrets": {"allow": ["FIXTURE_[A-Z_]+ ="], "ignore_paths": ["tests/fixtures/**"]},
-  "hooks": {"secrets": true, "commands": true, "gates": true, "stop": true, "context": true, "protected": true, "format": true}
+  "hooks": {"secrets": true, "commands": true, "confirm": true, "gates": true, "stop": true, "context": true, "protected": true, "format": true}
 }
 ```
 
 - `kind`: `unit`, `integration`, `e2e`, `lint`, `types`, `build`. `on`: `commit`, `push`, `stop`. Commands run from the repo root in `sh`; `timeout` defaults to 900 seconds (the hook itself allows 1800).
 - Globs: `*` stays inside one folder, `**` crosses folders.
 - `secrets.allow`: regular expressions matched against the flagged line. A line containing `sdlc:allow-secret` also passes; that marker is for humans, and agents are told to ask instead.
-- `hooks`: set an entry to `false` to turn that hook off in the repo.
+- `hooks`: set an entry to `false` to turn that hook off in the repo. Changing this file asks a person first.
+- In a repo with `protected` globs, every Bash call starts Python (a write can be a plain redirect); elsewhere only commands that can match a rule do.
 - Git-ignore `.sdlc/state/` (the gates skill adds the line; the folder also writes its own `.gitignore`).
 - A formatter that rewrites a file can make the agent's next edit fail with "file modified since read"; `format` is opt-in for that reason.
 
@@ -129,6 +133,7 @@ Updating never touches files already copied into a repo. When CHANGELOG.md says 
 Planned for later versions, driven by what goes wrong in real use:
 
 - More hooks (for example a guard that keeps the verifier read-only, and one that blocks weakening tests during a fix).
+- Per-task grants: limiting an implementer to the files and commands its task needs.
 - An eval harness and CI workflow templates.
 - Monitoring and lessons-file automation.
 

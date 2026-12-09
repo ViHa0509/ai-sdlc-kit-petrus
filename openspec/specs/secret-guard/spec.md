@@ -36,3 +36,18 @@ Before a Bash call that runs `git commit`, the kit SHALL scan the added lines of
 - **GIVEN** a staged file adds a GitHub token
 - **WHEN** an agent runs `git commit -m "x"`
 - **THEN** the commit is denied with the file name, line number and "GitHub token"
+
+### Requirement: Deny reading secret files
+Before a Read or Grep tool call, the kit SHALL deny it when `file_path` or `path` is a secret file (as defined in command-guard), or when a Grep `glob` selects secret files (such as `.env*` or `*.pem`). Before a Bash call, it SHALL deny interpreter inline code (`python -c`, `node -e` and similar) whose string literals name a secret file. `"hooks": {"secrets": false}` turns these checks off.
+
+#### Scenario: Read tool on .env
+- **WHEN** an agent reads `backend/.env` with the Read tool
+- **THEN** the call is denied
+
+#### Scenario: Python one-liner
+- **WHEN** an agent runs `python -c "print(open('.env').read())"`
+- **THEN** the call is denied
+
+#### Scenario: Example file
+- **WHEN** an agent reads `.env.example`
+- **THEN** the call is allowed

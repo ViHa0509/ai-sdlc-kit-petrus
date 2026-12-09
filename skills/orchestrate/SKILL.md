@@ -62,6 +62,7 @@ Stop the cycle and report `needs human` when:
 - a spec or design decision is needed;
 - a credential or API key is missing (name it);
 - an action is destructive or outward (push, deploy, delete data, send messages) and CLAUDE.md does not authorize it;
+- a hook asked for confirmation and the person declined it, or no person answered (running unattended). Do not try another command that reaches the same result;
 - the same task failed twice.
 
 Never push. Never edit specs or design to get a task through; that is a human decision unless the change itself is to write them.
